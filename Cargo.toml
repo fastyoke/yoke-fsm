@@ -1,0 +1,39 @@
+[package]
+name = "yoke-fsm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Durable FSM workflow engine for Rust: JSON-defined state machines, sandboxed JSONLogic guards, an append-only event ledger, optimistic concurrency, and a transactional outbox. In-memory or SQLite."
+repository = "https://github.com/fastyoke/yoke-fsm"
+homepage = "https://www.fastyoke.io/oss"
+documentation = "https://docs.rs/yoke-fsm"
+readme = "README.md"
+keywords = ["fsm", "workflow", "state-machine", "event-sourcing", "workflow-engine"]
+categories = ["data-structures", "asynchronous", "database"]
+
+[features]
+default = ["jsonlogic"]
+# Guard evaluation through `fsm-guards` (fuel-metered JSONLogic).
+jsonlogic = ["dep:fsm-guards"]
+# A durable `Store` on SQLite through sqlx.
+sqlite = ["dep:sqlx"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+fsm-guards = { version = "0.1", optional = true }
+sqlx = { version = "0.8", optional = true, default-features = false, features = ["sqlite", "runtime-tokio", "json"] }
+
+[dev-dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "sqlite_orders"
+required-features = ["sqlite"]
