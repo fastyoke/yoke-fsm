@@ -2,6 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 //! A durable [`Store`] on SQLite (feature `sqlite`).
+//!
+//! [`SqliteStore`] keeps instances, ledgers and the outbox in three tables
+//! (see [`SCHEMA`]). It uses `sqlx` with the tokio runtime and runtime-checked
+//! queries, so building it needs no database and no `DATABASE_URL`.
+//!
+//! SQLite is a good fit for a single-node service: one file, WAL mode for
+//! concurrent readers, and transactions strong enough for the commit
+//! contract. Writes are serialized by SQLite; the version check turns a lost
+//! race into [`Error::Conflict`](crate::Error::Conflict) rather than a
+//! silent overwrite.
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -15,10 +25,21 @@ use crate::ledger::{EntryKind, LedgerEntry};
 use crate::store::{Commit, Instance, OutboxItem, Store, StoreError};
 use crate::workflow::Action;
 
-/// The schema [`SqliteStore::migrate`] creates. Safe to run more than once.
+/// The schema [`SqliteStore::migrate`] creates. Safe to run more than once
+/// (every statement is `IF NOT EXISTS`).
+///
+/// - `fsm_instances`: one row per instance, keyed `(tenant_id, id)`, with the
+///   current `state` and `version`.
+/// - `fsm_ledger`: one row per ledger entry, keyed
+///   `(tenant_id, instance_id, seq)`; `data` holds JSON text.
+/// - `fsm_outbox`: one row per enqueued action; `acked_at_ms` is `NULL`
+///   until acknowledged. Each row references the ledger entry that caused it.
 ///
 /// The ledger is append-only in the database itself: triggers abort any
-/// `UPDATE` or `DELETE` on `fsm_ledger`.
+/// `UPDATE` or `DELETE` on `fsm_ledger`, including from raw SQL run by other
+/// tools. Foreign keys tie ledger rows to instances and outbox rows to
+/// ledger rows. If you manage migrations yourself, copy this text into a
+/// migration instead of calling [`SqliteStore::migrate`].
 pub const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS fsm_instances (
     tenant_id     TEXT    NOT NULL,
@@ -63,36 +84,67 @@ CREATE INDEX IF NOT EXISTS fsm_outbox_pending ON fsm_outbox (tenant_id, acked_at
 /// A [`Store`] on SQLite.
 ///
 /// [`SqliteStore::connect`] opens the database with WAL journaling, foreign
-/// keys on, `synchronous = NORMAL` and a 5 s busy timeout. Every query is
-/// scoped by `tenant_id`.
+/// keys on, `synchronous = NORMAL` and a 5 s busy timeout, then creates the
+/// schema. Every query is scoped by `tenant_id`.
+///
+/// Cloning is cheap: clones share the connection pool.
+///
+/// ```no_run
+/// use yoke_fsm::{Engine, SqliteStore, Workflow};
+///
+/// # async fn run(workflow: Workflow) -> Result<(), yoke_fsm::Error> {
+/// let store = SqliteStore::connect("sqlite://workflows.db")
+///     .await
+///     .map_err(yoke_fsm::Error::Store)?;
+/// let engine = Engine::new(workflow, store)?;
+/// engine.start("acme", "order-1", None).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
+    /// The connection pool; clones of the store share it.
     pool: SqlitePool,
 }
 
+/// Wrap a sqlx error as [`StoreError::Backend`].
 fn backend(e: sqlx::Error) -> StoreError {
     StoreError::Backend(e.to_string())
 }
 
+/// A version or seq as SQLite's `INTEGER`.
 fn to_i64(v: u64) -> Result<i64, StoreError> {
     i64::try_from(v).map_err(|_| StoreError::Backend("version overflow".into()))
 }
 
+/// A stored `INTEGER` as a version or seq; negative values are corrupt data.
 fn to_u64(v: i64) -> Result<u64, StoreError> {
     u64::try_from(v).map_err(|_| StoreError::Backend("negative version in database".into()))
 }
 
+/// Serialize JSON for a `TEXT` column.
 fn json_text(v: &serde_json::Value) -> Result<String, StoreError> {
     serde_json::to_string(v).map_err(|e| StoreError::Backend(e.to_string()))
 }
 
+/// Parse a `TEXT` column holding JSON.
 fn parse_json(s: &str) -> Result<serde_json::Value, StoreError> {
     serde_json::from_str(s).map_err(|e| StoreError::Backend(e.to_string()))
 }
 
 impl SqliteStore {
-    /// Open (creating if needed) the database at `url`, for example
-    /// `sqlite://workflows.db` or `sqlite::memory:`, and create the schema.
+    /// Open the database at `url`, creating the file if needed, and create
+    /// the schema.
+    ///
+    /// `url` is a sqlx SQLite URL such as `sqlite://workflows.db` or
+    /// `sqlite::memory:`. An in-memory database lives in one connection, so
+    /// for `:memory:` the pool is limited to one connection; file databases
+    /// get up to eight.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Backend`] if the URL is invalid, the file cannot be
+    /// opened, or the schema cannot be created.
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
         let opts = SqliteConnectOptions::from_str(url)
             .map_err(backend)?
@@ -113,13 +165,21 @@ impl SqliteStore {
         Ok(store)
     }
 
-    /// Use an existing pool. Call [`SqliteStore::migrate`] once before use.
-    /// The pool should have foreign keys enabled.
+    /// Use an existing pool, for example one your application already shares.
+    ///
+    /// Call [`SqliteStore::migrate`] once before use (or apply [`SCHEMA`]
+    /// through your own migrations). Enable foreign keys on the pool's
+    /// connections, or the references between tables are not enforced.
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self { pool }
     }
 
-    /// Create the tables and triggers in [`SCHEMA`] if they do not exist.
+    /// Create the tables, triggers and index in [`SCHEMA`] if they do not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Backend`] if a statement fails.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         sqlx::raw_sql(SCHEMA)
             .execute(&self.pool)
@@ -128,7 +188,8 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The underlying pool.
+    /// The underlying pool, for queries of your own (reporting on
+    /// `fsm_ledger`, for example).
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }

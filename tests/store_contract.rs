@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 FastYoke, Inc.
 // SPDX-License-Identifier: MIT
 
+// These tests use JSONLogic guards.
+#![cfg(feature = "jsonlogic")]
+
 //! One behavioural suite, run against every store.
 
 mod common;

@@ -1,7 +1,17 @@
 // SPDX-FileCopyrightText: 2026 FastYoke, Inc.
 // SPDX-License-Identifier: MIT
 
-//! Persistence: the [`Store`] trait and the in-memory store.
+//! Persistence: the [`Store`] trait and the in-memory [`MemoryStore`].
+//!
+//! A store holds three things per tenant: instances (current state and
+//! version), each instance's append-only ledger, and the outbox of actions
+//! waiting to run. The [`Engine`](crate::Engine) only ever writes through
+//! [`Store::commit`], which must apply a state change, its ledger entry and
+//! its actions all together or not at all.
+//!
+//! The crate ships [`MemoryStore`] and, with the `sqlite` feature,
+//! [`SqliteStore`](crate::SqliteStore). See [`Store`] for what an
+//! implementation for another database must guarantee.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,40 +24,50 @@ use crate::ledger::{EntryKind, LedgerEntry};
 use crate::workflow::Action;
 
 /// A workflow instance: one order, one ticket, one shipment.
+///
+/// This is the cheap, current view. The full history lives in the ledger
+/// ([`Engine::history`](crate::Engine::history)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     /// The tenant that owns it. Every store query is scoped by tenant.
     pub tenant: String,
-    /// Its id, unique within the tenant.
+    /// Its id, unique within the tenant. Chosen by the caller.
     pub id: String,
-    /// The current state.
+    /// The current state, a [known state](crate::Workflow::known_states) of the workflow.
     pub state: String,
-    /// Bumped by every commit. Equals the `seq` of the last ledger entry.
+    /// Bumped by every commit, starting at 1 on creation.
+    ///
+    /// Always equals the `seq` of the instance's last ledger entry, and is the
+    /// value optimistic concurrency checks against.
     pub version: u64,
 }
 
 /// A ledger entry before the store assigns its `seq`.
+///
+/// Built by the engine and carried in a [`Commit`]. The fields mean the same
+/// as on [`LedgerEntry`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewEntry {
     /// What happened.
     pub kind: EntryKind,
-    /// The event name, for transitions.
+    /// The event name; `Some` only for transitions.
     pub event: Option<String>,
-    /// The state before.
+    /// The state before; `None` only for creation.
     pub from: Option<String>,
     /// The state after.
     pub to: String,
-    /// Who did it.
+    /// Who did it, if known.
     pub actor: Option<String>,
-    /// Why, for overrides.
+    /// Why; `Some` only for overrides.
     pub reason: Option<String>,
-    /// The event data.
+    /// The event data the guard saw; `null` for creation and overrides.
     pub data: Value,
-    /// Commit time, ms since the Unix epoch.
+    /// Commit time, in milliseconds since the Unix epoch.
     pub recorded_at_ms: i64,
 }
 
 impl NewEntry {
+    /// The stored entry, with `seq` assigned.
     pub(crate) fn into_entry(self, seq: u64) -> LedgerEntry {
         LedgerEntry {
             seq,
@@ -65,99 +85,146 @@ impl NewEntry {
 
 /// One atomic write: move the instance, append to its ledger, enqueue actions.
 ///
-/// A store must apply all of it or none of it. `expected_version == 0` means
-/// "create": it fails with [`StoreError::Conflict`] if the instance exists.
-/// Otherwise the write applies only if the stored version still equals
-/// `expected_version` (optimistic concurrency).
+/// A store must apply all of it or none of it.
+///
+/// - `expected_version == 0` means **create**: insert the instance with
+///   version 1, or fail with [`StoreError::Conflict`] if it already exists.
+/// - Otherwise **update**: apply only if the stored version still equals
+///   `expected_version`, and set it to `expected_version + 1`. If it does
+///   not, fail with [`StoreError::Conflict`] and write nothing.
+///
+/// The ledger entry gets `seq = expected_version + 1`, and each outbox item
+/// records that `seq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
-    /// The tenant.
+    /// The tenant that owns the instance.
     pub tenant: String,
     /// The instance id.
     pub id: String,
-    /// The version the writer read; 0 to create.
+    /// The version the writer read, or 0 to create the instance.
     pub expected_version: u64,
-    /// The state to write.
+    /// The state to store.
     pub state: String,
     /// The ledger entry to append. Its `seq` will be `expected_version + 1`.
     pub entry: NewEntry,
-    /// Actions to enqueue in the outbox.
+    /// Actions to enqueue in the outbox, in order. Often empty.
     pub outbox: Vec<Action>,
 }
 
-/// An action waiting in the outbox.
+/// An action waiting in the outbox, as returned by
+/// [`Engine::pending`](crate::Engine::pending).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutboxItem {
-    /// Outbox id, unique within the store. Pass it to [`Store::ack`].
+    /// Outbox id, unique within the store and increasing in enqueue order.
+    /// Pass it to [`Engine::ack`](crate::Engine::ack); it also makes a good
+    /// idempotency key for the side effect.
     pub id: i64,
-    /// The tenant.
+    /// The tenant that owns the instance.
     pub tenant: String,
     /// The instance whose transition enqueued it.
     pub instance_id: String,
-    /// The ledger `seq` of that transition.
+    /// The ledger `seq` of that transition, linking the action to the
+    /// history entry that caused it.
     pub seq: u64,
-    /// The action.
+    /// What to do.
     pub action: Action,
 }
 
 /// Store failures.
+///
+/// The engine turns these into [`Error::Conflict`](crate::Error::Conflict),
+/// [`Error::AlreadyExists`](crate::Error::AlreadyExists) or
+/// [`Error::Store`](crate::Error::Store).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     /// The version check failed, or the instance to create already exists.
+    /// Nothing was written.
     #[error("version conflict")]
     Conflict,
-    /// Anything else.
+    /// Anything else: a database error, a poisoned lock, bad stored data.
+    /// The message is for logs.
     #[error("store error: {0}")]
     Backend(String),
 }
 
 /// Where instances, ledgers and the outbox live.
 ///
-/// Implement it for your database. Every method takes a tenant and must only
-/// touch that tenant's rows.
+/// Implement it to run the engine on another database. The methods return
+/// `Send` futures, so you can write them as `async fn` in your `impl`.
+///
+/// # Contract
+///
+/// - **Tenant isolation.** Every method takes a tenant and must only read or
+///   write that tenant's rows. Include the tenant in every query.
+/// - **Atomic commits.** [`Store::commit`] applies the instance change, the
+///   ledger entry and the outbox items together, or none of them. Use one
+///   database transaction.
+/// - **Optimistic concurrency.** A commit checks the version it was given
+///   (see [`Commit`]) and fails with [`StoreError::Conflict`] on a mismatch.
+///   Make the check part of the write itself (`UPDATE ... WHERE version = ?`)
+///   rather than a separate read, or two writers can both pass it.
+/// - **Append-only ledger.** Never update or delete a ledger entry. If your
+///   database supports it, enforce this with permissions or triggers, as
+///   [`SqliteStore`](crate::SqliteStore) does.
+///
+/// Run the crate's test suite pattern against your store: create, conflict,
+/// tenant isolation and outbox ack are the behaviours that matter.
 pub trait Store: Send + Sync {
-    /// Load an instance.
+    /// Load an instance, or `None` if it does not exist in `tenant`.
     fn load(
         &self,
         tenant: &str,
         id: &str,
     ) -> impl Future<Output = Result<Option<Instance>, StoreError>> + Send;
 
-    /// Apply a [`Commit`] atomically. Returns the new version.
+    /// Apply a [`Commit`] atomically and return the new version
+    /// (`expected_version + 1`). See [Contract](Store#contract).
     fn commit(&self, commit: Commit) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
-    /// An instance's ledger, oldest first.
+    /// An instance's ledger entries ordered by `seq`, oldest first. Empty if
+    /// the instance does not exist.
     fn ledger(
         &self,
         tenant: &str,
         id: &str,
     ) -> impl Future<Output = Result<Vec<LedgerEntry>, StoreError>> + Send;
 
-    /// Up to `limit` unacknowledged outbox items for a tenant, oldest first.
+    /// Up to `limit` unacknowledged outbox items for `tenant`, oldest first.
     fn pending(
         &self,
         tenant: &str,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<OutboxItem>, StoreError>> + Send;
 
-    /// Mark outbox items done. Unknown ids are ignored.
+    /// Mark outbox items done. Ids that are unknown, already acknowledged or
+    /// belong to another tenant are ignored.
     fn ack(&self, tenant: &str, ids: &[i64])
         -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
+/// `(tenant, id)`.
 type Key = (String, String);
 
+/// Everything a [`MemoryStore`] holds, behind one lock.
 #[derive(Debug, Default)]
 struct Mem {
+    /// Each instance with its ledger.
     instances: HashMap<Key, (Instance, Vec<LedgerEntry>)>,
+    /// Outbox items in enqueue order, with an "acknowledged" flag.
     outbox: Vec<(OutboxItem, bool)>,
+    /// The last outbox id handed out.
     next_outbox_id: i64,
 }
 
-/// A [`Store`] in process memory. For tests, prototypes and single-process
-/// tools; nothing survives a restart.
+/// A [`Store`] in process memory.
+///
+/// For tests, prototypes and single-process tools: nothing survives a
+/// restart. It meets the whole [`Store`] contract, including atomic commits
+/// and version checks, with one mutex around all data, so behaviour you test
+/// against it carries over to a durable store.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
+    /// All data, behind one lock.
     inner: Mutex<Mem>,
 }
 
@@ -167,6 +234,8 @@ impl MemoryStore {
         Self::default()
     }
 
+    /// Run `f` with the lock held. A poisoned lock becomes
+    /// [`StoreError::Backend`] rather than a panic.
     fn with<T>(&self, f: impl FnOnce(&mut Mem) -> Result<T, StoreError>) -> Result<T, StoreError> {
         let mut guard = self
             .inner
