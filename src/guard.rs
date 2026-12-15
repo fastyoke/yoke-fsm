@@ -25,7 +25,7 @@ pub enum GuardError {
     #[error("guard type error: {0}")]
     TypeError(String),
     /// The rule needed more evaluation steps than its budget allows.
-    #[error("guard rule exceeded its budget of {0} nodes")]
+    #[error("guard rule too complex (node limit: {0})")]
     BudgetExceeded(usize),
     /// A custom operator registered with the evaluator failed.
     #[error("custom operator '{op}' failed: {message}")]
