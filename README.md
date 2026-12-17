@@ -14,7 +14,8 @@ durable on SQLite.
 Part of the workflow engine behind [FastYoke](https://www.fastyoke.io), which
 runs multi-tenant logistics and business workflows in production: FastYoke's
 engine evaluates every transition guard, and checks every workflow it saves,
-through this crate.
+through this crate. The same guard evaluator decides conditional page routing
+in FastYoke's [free form builder](https://www.fastyoke.io/free-forms).
 
 ```toml
 [dependencies]
