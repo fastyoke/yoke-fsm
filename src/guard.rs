@@ -127,13 +127,19 @@ impl GuardEvaluator for NoGuards {
 /// `{"and": [...]}`, `{"in": [x, [..]]}`, with `{"var": "path.to.field"}`
 /// reading from the event data. Truthiness follows the JSONLogic spec.
 ///
-/// Two safeguards on top of plain JSONLogic:
+/// Three safeguards on top of plain JSONLogic:
 ///
 /// - **Budget.** Evaluation counts nodes and stops at the budget
 ///   ([`DEFAULT_BUDGET`](JsonLogicGuards::DEFAULT_BUDGET) = 200), returning
 ///   [`GuardError::BudgetExceeded`].
 /// - **Missing variables are errors.** A `var` whose root key is absent from
 ///   the data returns [`GuardError::MissingVar`] instead of `null`.
+/// - **Ambiguous rules are errors.** JSONLogic reads an object with more than
+///   one key as a literal, which is always true. Where a rule is expected,
+///   such an object returns [`GuardError::Malformed`] instead of passing.
+///
+/// Guards compiled from a `.yoke` file carry a `"kind": "json_logic"` tag
+/// beside the operator. It is removed before evaluation.
 ///
 /// The evaluator holds no state and is `Copy`; build one per engine.
 ///
@@ -150,6 +156,8 @@ impl GuardEvaluator for NoGuards {
 pub struct JsonLogicGuards {
     /// Maximum nodes one evaluation may visit.
     budget: usize,
+    /// Read a multi-key object as a literal instead of refusing it.
+    literal_objects: bool,
 }
 
 #[cfg(feature = "jsonlogic")]
@@ -160,8 +168,70 @@ impl JsonLogicGuards {
 
     /// An evaluator with a custom node budget.
     pub fn with_budget(budget: usize) -> Self {
-        Self { budget }
+        Self {
+            budget,
+            literal_objects: false,
+        }
     }
+
+    /// Read an object with more than one key as a literal, as plain JSONLogic
+    /// does, instead of refusing it.
+    ///
+    /// **Such a guard always passes.** Use this only to keep already-stored
+    /// rules behaving as they did while you find and correct them.
+    #[must_use]
+    pub fn allow_literal_objects(mut self) -> Self {
+        self.literal_objects = true;
+        self
+    }
+}
+
+/// Whether this entry is the `"kind": "json_logic"` tag on a compiled guard.
+#[cfg(feature = "jsonlogic")]
+fn is_tag(key: &str, value: &Value) -> bool {
+    key == "kind" && value.as_str() == Some("json_logic")
+}
+
+/// `rule` without any `json_logic` tag, at any depth. A tagged object has two
+/// keys, which JSONLogic reads as a literal: true whatever the data says.
+#[cfg(feature = "jsonlogic")]
+fn untagged(rule: &Value) -> Value {
+    match rule {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, v)| !is_tag(k, v))
+                .map(|(k, v)| (k.clone(), untagged(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(untagged).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Refuse an object that stands where a rule is expected but does not have
+/// exactly one operator. `{}` means "no rule" and passes. Lists written inside
+/// an argument, and the arguments of `var`, are data and are not checked.
+#[cfg(feature = "jsonlogic")]
+fn check_shape(rule: &Value) -> Result<(), GuardError> {
+    let Value::Object(map) = rule else {
+        return Ok(());
+    };
+    let operators = map.iter().filter(|(k, v)| !is_tag(k, v)).count();
+    if operators > 1 || (operators == 0 && !map.is_empty()) {
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        return Err(GuardError::Malformed(format!(
+            "expected one operator, found keys: {}",
+            keys.join(", ")
+        )));
+    }
+    for (op, args) in map.iter().filter(|(k, v)| !is_tag(k, v)) {
+        match args {
+            _ if op == "var" => {}
+            Value::Array(items) => items.iter().try_for_each(check_shape)?,
+            single => check_shape(single)?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "jsonlogic")]
@@ -174,8 +244,11 @@ impl Default for JsonLogicGuards {
 #[cfg(feature = "jsonlogic")]
 impl GuardEvaluator for JsonLogicGuards {
     fn evaluate(&self, rule: &Value, data: &Value) -> Result<bool, GuardError> {
+        if !self.literal_objects {
+            check_shape(rule)?;
+        }
         let ctx = fsm_guards::EvalCtx::new().with_fuel(self.budget);
-        fsm_guards::evaluate(rule, data, &ctx).map_err(|e| match e {
+        fsm_guards::evaluate(&untagged(rule), data, &ctx).map_err(|e| match e {
             fsm_guards::GuardError::Malformed(m) => GuardError::Malformed(m),
             fsm_guards::GuardError::MissingVar(p) => GuardError::MissingVar(p),
             fsm_guards::GuardError::TypeError(m) => GuardError::TypeError(m),
