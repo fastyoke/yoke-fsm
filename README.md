@@ -131,7 +131,9 @@ against the event's data:
 
 A rule that reads a variable the data does not have is an error
 ([`GuardError::MissingVar`]), not a silent `false`, and a rule that exceeds its
-node budget is stopped. Without the feature, [`NoGuards`] refuses any guarded
+node budget is stopped. An object with two operators, such as
+`{ ">": [...], "<": [...] }`, is an error too: plain JSONLogic reads it as a
+literal, which would always pass. Combine them with `and`. Without the feature, [`NoGuards`] refuses any guarded
 transition; implement [`GuardEvaluator`] to bring your own rule language. Keep
 evaluators pure: no I/O, no clock.
 

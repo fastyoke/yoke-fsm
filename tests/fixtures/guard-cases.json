@@ -1,0 +1,38 @@
+{
+  "about": "Guard rules with the result every FastYoke evaluator must give. Run by the yoke-fsm crate, the npm `fastyoke` runtime and the hosted engine. `expect` is true, false, or an error: missing_var or malformed. `strict_only` marks a refusal that `allow_literal_objects` turns off.",
+  "cases": [
+    { "name": "plain rule passes", "rule": { "==": [{ "var": "decision" }, "approved"] }, "data": { "decision": "approved" }, "expect": true },
+    { "name": "plain rule refuses", "rule": { "==": [{ "var": "decision" }, "approved"] }, "data": { "decision": "denied" }, "expect": false },
+    { "name": "compiled rule passes", "rule": { "==": [{ "var": "decision" }, "approved"], "kind": "json_logic" }, "data": { "decision": "approved" }, "expect": true },
+    { "name": "compiled rule refuses", "rule": { "==": [{ "var": "decision" }, "approved"], "kind": "json_logic" }, "data": { "decision": "denied" }, "expect": false },
+    { "name": "tag first", "rule": { "kind": "json_logic", "!!": [{ "var": "notes" }] }, "data": { "notes": "" }, "expect": false },
+    { "name": "tag nested under and", "rule": { "and": [{ "kind": "json_logic", "!!": [{ "var": "a" }] }, { "!!": [{ "var": "b" }] }] }, "data": { "a": "", "b": "x" }, "expect": false },
+    { "name": "tag nested under an unwrapped argument", "rule": { "!!": { "kind": "json_logic", "==": [{ "var": "a" }, 1] } }, "data": { "a": 2 }, "expect": false },
+
+    { "name": "missing field", "rule": { "==": [{ "var": "decision" }, "approved"] }, "data": {}, "expect": "missing_var", "var": "decision" },
+    { "name": "missing field does not satisfy a not-equal", "rule": { "!=": [{ "var": "decision" }, "denied"] }, "data": {}, "expect": "missing_var", "var": "decision" },
+    { "name": "missing field does not count as zero", "rule": { "<": [{ "var": "n" }, 5] }, "data": {}, "expect": "missing_var", "var": "n" },
+    { "name": "missing field in a compiled rule", "rule": { "!!": [{ "var": "notes" }], "kind": "json_logic" }, "data": {}, "expect": "missing_var", "var": "notes" },
+    { "name": "missing field in a branch that would not run", "rule": { "or": [true, { "var": "gone" }] }, "data": {}, "expect": "missing_var", "var": "gone" },
+    { "name": "missing root of a path", "rule": { "var": "order.total" }, "data": {}, "expect": "missing_var", "var": "order.total" },
+    { "name": "single-element var array", "rule": { "var": ["gone"] }, "data": {}, "expect": "missing_var", "var": "gone" },
+    { "name": "an inherited property is not a field", "rule": { "!!": [{ "var": "constructor" }] }, "data": {}, "expect": "missing_var", "var": "constructor" },
+    { "name": "only the root must exist", "rule": { "!!": [{ "var": "order.total" }] }, "data": { "order": {} }, "expect": false },
+    { "name": "null field is present", "rule": { "!!": [{ "var": "a" }] }, "data": { "a": null }, "expect": false },
+    { "name": "empty list is false", "rule": { "var": "items" }, "data": { "items": [] }, "expect": false },
+    { "name": "default stands in for a missing field", "rule": { "!=": [{ "var": ["band", "Unscored"] }, "Cold"] }, "data": {}, "expect": true },
+    { "name": "missing operator may name an absent field", "rule": { "!!": [{ "missing": ["a"] }] }, "data": {}, "expect": true },
+    { "name": "missing operator with the field present", "rule": { "!!": [{ "missing": ["a"] }] }, "data": { "a": 1 }, "expect": false },
+
+    { "name": "empty object is no rule", "rule": {}, "data": {}, "expect": true },
+    { "name": "unknown operator", "rule": { "frobnicate": [1] }, "data": {}, "expect": "malformed" },
+    { "name": "unknown kind on its own", "rule": { "kind": "related_count" }, "data": {}, "expect": "malformed" },
+    { "name": "a literal list of records is data", "rule": { "in": ["x", ["x", { "a": 1, "b": 2 }]] }, "data": {}, "expect": true },
+    { "name": "a var default may be a record", "rule": { "!!": [{ "var": ["a", { "x": 1, "y": 2 }] }] }, "data": {}, "expect": true },
+
+    { "name": "two operators in one object", "rule": { ">": [{ "var": "n" }, 1], "<": [{ "var": "n" }, 5] }, "data": { "n": 9 }, "expect": "malformed", "strict_only": true },
+    { "name": "two operators, nested", "rule": { "and": [true, { "==": [1, 2], "!=": [1, 1] }] }, "data": {}, "expect": "malformed", "strict_only": true },
+    { "name": "related-record guard", "rule": { "kind": "related_count", "entity": "Note", "where": {}, "op": ">=", "n": 2 }, "data": {}, "expect": "malformed", "strict_only": true },
+    { "name": "tag with no rule", "rule": { "kind": "json_logic" }, "data": {}, "expect": "malformed", "strict_only": true }
+  ]
+}
